@@ -67,7 +67,9 @@ export async function POST(request: NextRequest) {
       if (!activity || !canEditActivityRecap(session.user, activity.activityManagers)) {
         return NextResponse.json({ error: "Forbidden" }, { status: 403 });
       }
-      if (activity.status !== "completed") return NextResponse.json({ error: "Activity must be completed" }, { status: 409 });
+      if (activity.status !== "open" && activity.status !== "completed") {
+        return NextResponse.json({ error: "Activity cannot accept recap photos" }, { status: 409 });
+      }
     }
 
     if (!file) {

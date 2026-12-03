@@ -1,5 +1,6 @@
 export const MAX_RECAP_PHOTOS = 12;
 export const MAX_RECAP_TEXT = 5000;
+export const RECAP_IMAGE_TYPES = ["image/jpeg", "image/png", "image/webp", "image/gif", "image/avif"] as readonly string[];
 
 export type ActivityRecap = {
   albumUrl: string;
@@ -7,6 +8,17 @@ export type ActivityRecap = {
   photoKeys: string[];
 };
 export type PublicActivityRecap = Omit<ActivityRecap, "albumUrl">;
+
+export function isGooglePhotosAlbumUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    if (url.protocol !== "https:" || url.username || url.password || url.port) return false;
+    return (url.hostname === "photos.app.goo.gl" && /^\/[^/]+\/?$/.test(url.pathname)) ||
+      (url.hostname === "photos.google.com" && /^\/(?:u\/\d+\/)?(?:share|album)\/[^/]+\/?$/.test(url.pathname));
+  } catch {
+    return false;
+  }
+}
 
 export function parseActivityRecap(value: unknown, activityId: string): ActivityRecap | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;

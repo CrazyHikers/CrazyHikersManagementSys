@@ -7,14 +7,14 @@ import {
 } from "@/lib/notify";
 import { getBaseUrl } from "@/lib/url";
 import { findSameDayCommitment } from "@/lib/activity";
-import { getFlagSettings, isBanActive, unexpiredCutoff } from "@/lib/flags";
+import { getFlagSettings, isRegistrationFlagActive, unexpiredCutoff } from "@/lib/flags";
 
 // Daily sweep that fires two manager-targeted reminders:
 //
 //  1. confirm_registrations_reminder — for activities whose deadline has
 //     passed but registrations are still pending, capacity is not yet
 //     filled, and at least one pending registration is actually confirmable
-//     (i.e. user isn't shadow-banned and has no same-day conflict). Without
+//     (i.e. user has no active flag or same-day conflict). Without
 //     these filters managers would get nagged about activities where there's
 //     nothing they can do.
 //
@@ -90,15 +90,13 @@ export async function POST(request: NextRequest) {
         continue;
       }
 
-      // Filter shadow-banned users out of pending — managers can't act on
-      // those rows anyway.
-      const notBanned = activity.registrations.filter(
-        (r) => !r.user.flags.some((f) => isBanActive(f, flagSettings, now))
+      const eligible = activity.registrations.filter(
+        (r) => !r.user.flags.some((f) => isRegistrationFlagActive(f, flagSettings, now))
       );
 
       // Filter same-day conflicts. Sequential to keep DB pressure low.
-      const confirmable: typeof notBanned = [];
-      for (const r of notBanned) {
+      const confirmable: typeof eligible = [];
+      for (const r of eligible) {
         const conflict = await findSameDayCommitment(
           r.userEmail,
           activity.date,

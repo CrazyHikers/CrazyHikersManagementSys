@@ -5,6 +5,13 @@ import { can, canApproveRegistrations } from "@/lib/permissions";
 import { findSameDayCommitment } from "@/lib/activity";
 import { notify, registrationConfirmedDispatch } from "@/lib/notify";
 import { getBaseUrl } from "@/lib/url";
+import { getFlagSettings, registrationBlockingFlags } from "@/lib/flags";
+import type { Prisma } from "@/generated/prisma/client";
+
+const attendanceEligible: Prisma.RegistrationWhereInput = {
+  status: { in: ["registration_confirmed", "attended", "absent"] },
+  activity: { status: "open" },
+};
 
 export async function GET(
   _req: NextRequest,
@@ -59,7 +66,7 @@ export async function PATCH(
       await db.$transaction(
         updates.map((u) =>
           db.registration.update({
-            where: { activityId_userEmail: { activityId, userEmail: u.userEmail } },
+            where: { activityId_userEmail: { activityId, userEmail: u.userEmail }, ...attendanceEligible },
             data: { status: u.status },
           })
         )
@@ -89,6 +96,15 @@ export async function PATCH(
         return NextResponse.json(
           { error: "Intern managers cannot approve registrations" },
           { status: 403 }
+        );
+      }
+
+      const blockingFlags = registrationBlockingFlags(await getFlagSettings());
+      const activeFlag = await db.userFlag.findFirst({ where: { ...blockingFlags, userEmail }, select: { id: true } });
+      if (activeFlag) {
+        return NextResponse.json(
+          { error: "A member with an active flag cannot be approved", code: "REGISTRATION_FLAG_ACTIVE" },
+          { status: 409 },
         );
       }
 
@@ -132,6 +148,9 @@ export async function PATCH(
         db.registration.update({
           where: {
             activityId_userEmail: { activityId, userEmail },
+            status: "registered",
+            activity: { status: "open" },
+            user: { flags: { none: blockingFlags } },
           },
           data: { status: "registration_confirmed", confirmedAt: new Date() },
         }),
@@ -163,6 +182,7 @@ export async function PATCH(
       await db.registration.update({
         where: {
           activityId_userEmail: { activityId, userEmail },
+          ...(status === "attended" || status === "absent" ? attendanceEligible : {}),
         },
         data: { status },
       });
@@ -170,6 +190,9 @@ export async function PATCH(
 
     return NextResponse.json({ success: true });
   } catch (error) {
+    if (error && typeof error === "object" && "code" in error && error.code === "P2025") {
+      return NextResponse.json({ error: "Registration has changed or is no longer eligible" }, { status: 409 });
+    }
     console.error("Update registration error:", error);
     return NextResponse.json(
       { error: "Internal server error" },

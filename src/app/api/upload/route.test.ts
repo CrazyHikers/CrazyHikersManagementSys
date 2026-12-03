@@ -32,10 +32,15 @@ it("rejects another manager or an unconfirmed invitation", async () => {
   expect((await upload()).status).toBe(403);
   expect(mocks.uploadFile).not.toHaveBeenCalled();
 });
-it("rejects unfinished activities and unsupported files", async () => {
-  expect((await upload(`activity-recaps/${id}`, "text/html")).status).toBe(415);
+it("accepts recap uploads while the activity is open and rejects cancelled activities", async () => {
   mocks.findUnique.mockResolvedValue({ status: "open", activityManagers: [manager] });
+  expect((await upload()).status).toBe(200);
+  mocks.findUnique.mockResolvedValue({ status: "cancelled", activityManagers: [manager] });
   expect((await upload()).status).toBe(409);
+  expect(mocks.uploadFile).toHaveBeenCalledTimes(1);
+});
+it("rejects unsupported recap files", async () => {
+  expect((await upload(`activity-recaps/${id}`, "text/html")).status).toBe(415);
   expect(mocks.uploadFile).not.toHaveBeenCalled();
 });
 it("preserves existing non-recap uploads", async () => {

@@ -1,3 +1,4 @@
+import type { Prisma } from "@/generated/prisma/client";
 import { getSettings } from "./settings";
 
 export interface FlagSettings {
@@ -60,6 +61,27 @@ export function isFlagExpired(
   now: Date = new Date()
 ): boolean {
   return computeExpiresAt(flag.activity.date, flag.flagType, settings) <= now;
+}
+
+export function isRegistrationFlagActive(
+  flag: { activity: { date: Date }; flagType: string },
+  settings: FlagSettings,
+  now: Date = new Date(),
+): boolean {
+  return isBanActive(flag, settings, now) && !isFlagExpired(flag, settings, now);
+}
+
+export function registrationBlockingFlags(settings: FlagSettings, now: Date = new Date()): Prisma.UserFlagWhereInput {
+  const types = ["yellow", "red"] as const;
+  return {
+    invalidated: false,
+    OR: types.map((flagType) => {
+      const cutoff = new Date(now);
+      const days = Math.min(settings[`ban_duration_${flagType}`], settings[`flag_expiry_days_${flagType}`]);
+      cutoff.setDate(cutoff.getDate() - days);
+      return { flagType, activity: { date: { gt: cutoff } } };
+    }),
+  };
 }
 
 /** Cutoff date for unexpired flags: uses max of both expiry periods. Refine with isFlagExpired() per flag. */

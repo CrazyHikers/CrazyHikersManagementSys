@@ -3,7 +3,7 @@ import { revalidateTag } from "next/cache";
 import { auth } from "@/lib/auth";
 import { db } from "@/lib/db";
 import { cacheTags } from "@/lib/cache-tags";
-import { canEditActivityRecap, parseActivityRecap } from "@/lib/activity-recap";
+import { canEditActivityRecap, parseActivityRecap, RECAP_IMAGE_TYPES } from "@/lib/activity-recap";
 import { headObject } from "@/lib/r2";
 
 export async function PUT(request: Request, { params }: { params: Promise<{ id: string }> }) {
@@ -22,7 +22,7 @@ export async function PUT(request: Request, { params }: { params: Promise<{ id: 
   if (!recap) return NextResponse.json({ error: "Invalid recap" }, { status: 400 });
   if (body.version !== activity.updatedAt.toISOString()) return NextResponse.json({ error: "Activity changed. Reload before editing." }, { status: 409 });
   const photos = await Promise.all(recap.photoKeys.map(headObject));
-  if (photos.some((photo) => !photo || !["image/jpeg", "image/png", "image/webp", "image/gif", "image/avif"].includes(photo.contentType))) {
+  if (photos.some((photo) => !photo || !RECAP_IMAGE_TYPES.includes(photo.contentType))) {
     return NextResponse.json({ error: "Invalid photo" }, { status: 400 });
   }
   // One atomic update keeps the recap consistent and rejects concurrent edits.

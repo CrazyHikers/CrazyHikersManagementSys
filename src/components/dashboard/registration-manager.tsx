@@ -30,6 +30,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Label } from "@/components/ui/label";
 import { toast } from "sonner";
 import { getTemplate } from "@/lib/events/templates";
+import { ActivityCompletionDialog } from "./activity-completion-dialog";
 
 export type RegistrationFormData = {
   transportTicket?: string;
@@ -63,7 +64,7 @@ export type Registration = {
     activityTitle: string;
     issuerName: string;
   }[];
-  isBanned: boolean;
+  activeApprovalFlag: "yellow" | "red" | null;
   pendingFlag: string | null;
   pendingFlagReason: string | null;
   proposalCount: number;
@@ -178,6 +179,8 @@ const AUTO_SAVE_DELAY_MS = 5000;
 export function RegistrationManager({
   activityId,
   activityStatus,
+  activityVersion,
+  canFinish,
   canViewMemberDetail,
   capacity,
   viewerIsIntern = false,
@@ -186,6 +189,8 @@ export function RegistrationManager({
 }: {
   activityId: string;
   activityStatus: string;
+  activityVersion: string;
+  canFinish: boolean;
   canViewMemberDetail: boolean;
   capacity: number;
   viewerIsIntern?: boolean;
@@ -206,7 +211,6 @@ export function RegistrationManager({
   // 'pending' = changes buffered or in-flight (not yet confirmed by server)
   // 'saved' = most recent batch confirmed by server; sticks until next change
   const [saveState, setSaveState] = useState<"idle" | "pending" | "saved">("idle");
-  const [finishOpen, setFinishOpen] = useState(false);
   const [cancelOpen, setCancelOpen] = useState(false);
   const [activityActionProcessing, setActivityActionProcessing] = useState(false);
 
@@ -215,6 +219,7 @@ export function RegistrationManager({
   // one batch request.
   const pendingChangesRef = useRef<Map<string, string>>(new Map());
   const pendingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const attendanceSaveRef = useRef(Promise.resolve(true));
 
   const confirmedCount = registrations.filter((r) =>
     ["registration_confirmed", "attended"].includes(r.status)
@@ -268,7 +273,7 @@ export function RegistrationManager({
         );
         if (!res.ok) {
           const data = await res.json().catch(() => ({}));
-          throw new Error(data.error || "Failed to update");
+          throw new Error(data.code === "REGISTRATION_FLAG_ACTIVE" ? t("activeFlagApprovalBlocked") : data.error || "Failed to update");
         }
         setRegistrations((prev) =>
           prev.map((r) =>
@@ -282,7 +287,7 @@ export function RegistrationManager({
         setSaving(null);
       }
     },
-    [activityId]
+    [activityId, setRegistrations, t]
   );
 
   // Intern action: propose / withdraw proposal on a pending member.
@@ -331,25 +336,29 @@ export function RegistrationManager({
   // was in flight). On failure, re-queue the dropped entries (without
   // clobbering any newer user choice) so they get retried on the next
   // flush cycle.
-  const drainAndSend = useCallback(async () => {
-    const entries = [...pendingChangesRef.current.entries()];
-    pendingChangesRef.current.clear();
-    if (entries.length === 0) return;
-    try {
-      await sendBatch(entries);
-      if (pendingChangesRef.current.size === 0 && !pendingTimerRef.current) {
-        setSaveState("saved");
-      }
-    } catch (err) {
-      for (const [email, status] of entries) {
-        if (!pendingChangesRef.current.has(email)) {
-          pendingChangesRef.current.set(email, status);
+  const drainAndSend = useCallback(() => {
+    const save = attendanceSaveRef.current.then(async () => {
+      const entries = [...pendingChangesRef.current.entries()];
+      pendingChangesRef.current.clear();
+      if (entries.length === 0) return true;
+      try {
+        await sendBatch(entries);
+        if (pendingChangesRef.current.size === 0 && !pendingTimerRef.current) {
+          setSaveState("saved");
         }
+        return true;
+      } catch (err) {
+        for (const [email, status] of entries) {
+          if (!pendingChangesRef.current.has(email)) {
+            pendingChangesRef.current.set(email, status);
+          }
+        }
+        toast.error(err instanceof Error ? err.message : "Failed to update");
+        return false;
       }
-      toast.error(err instanceof Error ? err.message : "Failed to update");
-      // Stay in 'pending' — the user knows from the toast and the indicator
-      // that the save did not complete.
-    }
+    });
+    attendanceSaveRef.current = save;
+    return save;
   }, [sendBatch]);
 
   // Debounced save — buffers every attendance toggle in a global map and
@@ -381,7 +390,7 @@ export function RegistrationManager({
       clearTimeout(pendingTimerRef.current);
       pendingTimerRef.current = null;
     }
-    await drainAndSend();
+    return await drainAndSend();
   }, [drainAndSend]);
 
   // Fire-and-forget flush for tab close / hard reloads. `keepalive: true`
@@ -425,7 +434,7 @@ export function RegistrationManager({
         });
         const data = await res.json();
         if (!res.ok) {
-          throw new Error(data.error || "Failed");
+          throw new Error(data.code === "ACTIVITY_FLAG_EXISTS" ? t("activityFlagExists") : data.error || "Failed");
         }
         setRegistrations((prev) =>
           prev.map((r) =>
@@ -434,11 +443,7 @@ export function RegistrationManager({
               : r
           )
         );
-        toast.success(
-          data.pendingFlag
-            ? t("flagPending", { type: data.pendingFlag })
-            : t("flagCleared")
-        );
+        toast.success(t("flagPending", { type: data.pendingFlag }));
       } catch (err) {
         toast.error(err instanceof Error ? err.message : "Failed to flag user");
       } finally {
@@ -503,36 +508,27 @@ export function RegistrationManager({
   const [bulkRemoving, setBulkRemoving] = useState(false);
   const unconfirmedCount = registrations.filter((r) => r.status === "registered").length;
 
-  // Finish / Cancel the activity. Flushes all pending attendance saves first
-  // so debounced "attended" marks don't get overwritten back to "absent" by
-  // the server-side finish transaction.
-  const runActivityAction = useCallback(
-    async (newStatus: "completed" | "cancelled") => {
+  const cancelActivity = useCallback(
+    async () => {
       setActivityActionProcessing(true);
       try {
-        await flushPendingSaves();
+        if (!(await flushPendingSaves())) return;
         const res = await fetch(`/api/activities/${activityId}`, {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ status: newStatus }),
+          body: JSON.stringify({ status: "cancelled" }),
         });
         if (!res.ok) throw new Error("Failed");
-        toast.success(
-          newStatus === "completed" ? t("activityFinished") : t("activityCancelled")
-        );
-        if (newStatus === "completed") {
-          router.push(`/${locale}/dashboard/activities/${activityId}?recap=1#activity-recap-editor`);
-        }
+        toast.success(t("activityCancelled"));
         router.refresh();
       } catch {
         toast.error("Failed");
       } finally {
         setActivityActionProcessing(false);
-        setFinishOpen(false);
         setCancelOpen(false);
       }
     },
-    [activityId, flushPendingSaves, router, t, locale]
+    [activityId, flushPendingSaves, router, t]
   );
 
   const removeAllUnconfirmed = useCallback(async () => {
@@ -564,39 +560,12 @@ export function RegistrationManager({
           <CardTitle>{t("registrationsTitle")}</CardTitle>
           {isEditable && (
             <div className="flex gap-2 flex-wrap">
-              <Dialog open={finishOpen} onOpenChange={setFinishOpen}>
-                <DialogTrigger
-                  render={
-                    <Button
-                      size="sm"
-                      className="bg-green-600 hover:bg-green-700"
-                      disabled={confirmedCount === 0}
-                    />
-                  }
-                >
-                  {t("finishActivity")}
-                </DialogTrigger>
-                <DialogContent>
-                  <DialogHeader>
-                    <DialogTitle>{t("finishConfirmTitle")}</DialogTitle>
-                    <DialogDescription>
-                      {t("finishConfirmDescription")}
-                    </DialogDescription>
-                  </DialogHeader>
-                  <DialogFooter>
-                    <DialogClose render={<Button variant="outline" />}>
-                      {t("cancelAction")}
-                    </DialogClose>
-                    <Button
-                      className="bg-green-600 hover:bg-green-700"
-                      onClick={() => runActivityAction("completed")}
-                      disabled={activityActionProcessing}
-                    >
-                      {activityActionProcessing ? "..." : t("confirmFinish")}
-                    </Button>
-                  </DialogFooter>
-                </DialogContent>
-              </Dialog>
+              {canFinish && <ActivityCompletionDialog
+                activityId={activityId}
+                version={activityVersion}
+                disabled={confirmedCount === 0 || activityActionProcessing || !!saving || !!flagging}
+                flushAttendance={flushPendingSaves}
+              />}
 
               <Dialog open={cancelOpen} onOpenChange={setCancelOpen}>
                 <DialogTrigger
@@ -617,7 +586,7 @@ export function RegistrationManager({
                     </DialogClose>
                     <Button
                       variant="destructive"
-                      onClick={() => runActivityAction("cancelled")}
+                      onClick={cancelActivity}
                       disabled={activityActionProcessing}
                     >
                       {activityActionProcessing ? "..." : t("confirmCancel")}
@@ -744,9 +713,9 @@ export function RegistrationManager({
                       {reg.redFlags} red
                     </Badge>
                   )}
-                  {reg.isBanned && (
-                    <Badge variant="destructive" className="text-xs">
-                      Banned
+                  {reg.status === "registered" && reg.activeApprovalFlag && (
+                    <Badge className={reg.activeApprovalFlag === "red" ? "bg-red-100 text-red-900 text-xs" : "bg-amber-100 text-amber-900 text-xs"}>
+                      {t(reg.activeApprovalFlag === "red" ? "redFlagApprovalBlocked" : "yellowFlagApprovalBlocked")}
                     </Badge>
                   )}
                 </div>
@@ -958,7 +927,7 @@ export function RegistrationManager({
                           size="sm"
                           className="h-8 text-xs bg-green-600 hover:bg-green-700"
                           onClick={() => updateStatus(reg.userEmail, "registration_confirmed")}
-                          disabled={saving === reg.userEmail || isAtCapacity}
+                          disabled={saving === reg.userEmail || isAtCapacity || !!reg.activeApprovalFlag}
                         >
                           {saving === reg.userEmail ? "..." : t("confirmRegistration")}
                         </Button>

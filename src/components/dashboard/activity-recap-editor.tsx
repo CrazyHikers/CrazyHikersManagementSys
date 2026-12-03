@@ -9,7 +9,8 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { hasActivityRecap, MAX_RECAP_PHOTOS, MAX_RECAP_TEXT, type ActivityRecap } from "@/lib/activity-recap";
+import { hasActivityRecap, MAX_RECAP_PHOTOS, MAX_RECAP_TEXT, RECAP_IMAGE_TYPES, type ActivityRecap } from "@/lib/activity-recap";
+import { uploadRecapPhoto } from "./activity-recap-upload";
 
 export function ActivityRecapEditor({ activityId, initialRecap, version, publicUrlPrefix, initialOpen = false }: {
   activityId: string; initialRecap: ActivityRecap | null; version: string; publicUrlPrefix: string; initialOpen?: boolean;
@@ -34,12 +35,7 @@ export function ActivityRecapEditor({ activityId, initialRecap, version, publicU
     setError("");
     try {
       for (const file of files) {
-        const data = new FormData();
-        data.append("file", file);
-        data.append("folder", `activity-recaps/${activityId}`);
-        const response = await fetch("/api/upload", { method: "POST", body: data });
-        if (!response.ok) throw new Error(t("uploadFailed"));
-        const { key } = await response.json();
+        const key = await uploadRecapPhoto(activityId, file);
         setRecap((current) => ({ ...current, photoKeys: [...current.photoKeys, key] }));
       }
     } catch { setError(t("uploadFailed")); }
@@ -81,7 +77,7 @@ export function ActivityRecapEditor({ activityId, initialRecap, version, publicU
               <div className="space-y-2">
                 <Label htmlFor="recap-photos">{t("photosLabel")}</Label>
                 <p className="text-sm text-muted-foreground">{t("photoLimit", { count: MAX_RECAP_PHOTOS })}</p>
-                <Input id="recap-photos" type="file" multiple accept="image/jpeg,image/png,image/webp,image/gif,image/avif" onChange={(e) => { const files = Array.from(e.target.files ?? []); e.target.value = ""; void upload(files); }} />
+                <Input id="recap-photos" type="file" multiple accept={RECAP_IMAGE_TYPES.join(",")} onChange={(e) => { const files = Array.from(e.target.files ?? []); e.target.value = ""; void upload(files); }} />
                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
                   {recap.photoKeys.map((key, index) => (
                     <div key={key} className="space-y-2">

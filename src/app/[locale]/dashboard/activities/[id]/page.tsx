@@ -4,7 +4,7 @@ import { notFound } from "next/navigation";
 import { db } from "@/lib/db";
 import { auth } from "@/lib/auth";
 import { can } from "@/lib/permissions";
-import { getFlagSettings, unexpiredCutoff, isBanActive } from "@/lib/flags";
+import { getFlagSettings, unexpiredCutoff, isRegistrationFlagActive } from "@/lib/flags";
 import { getPublicUrl } from "@/lib/r2";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -74,7 +74,8 @@ export default async function ActivityDetailPage({
 
   const isEditable = activity.status === "open";
   const publicRecap = readPublicActivityRecap({ description: activity.recapDescription, photoKeys: activity.recapPhotoKeys }, id);
-  const canEditRecap = activity.status === "completed" && canEditActivityRecap(session?.user, activity.activityManagers);
+  const canManageRecap = canEditActivityRecap(session?.user, activity.activityManagers);
+  const canEditRecap = activity.status === "completed" && canManageRecap;
   const privateRecap = canEditRecap ? await db.activity.findUnique({ where: { id }, select: { recapAlbumUrl: true } }) : null;
   const openRecap = (await searchParams).recap === "1";
 
@@ -93,21 +94,16 @@ export default async function ActivityDetailPage({
   });
   const existingEmails = new Set(activity.activityManagers.map((am) => am.userEmail));
 
-  // Build the registration list for the RegistrationManager. Filter out
-  // shadow-banned pending registrations and sort so confirmed/attended/absent
-  // land on top; still-pending `registered` rows sink to the bottom.
+  // Include flagged members in the registration list and show their approval restriction.
   const now = new Date();
   const viewerEmail = session?.user?.email ?? null;
   const registrations = activity.registrations
-    .filter((r) => {
-      if (r.status !== "registered") return true;
-      const hasActiveBan = r.user.flags.some((f) => isBanActive(f, flagSettings, now));
-      return !hasActiveBan;
-    })
     .map((r) => {
       const activeFlags = r.user.flags;
-      const yellowCount = activeFlags.filter((f) => f.flagType === "yellow").length;
-      const redCount = activeFlags.filter((f) => f.flagType === "red").length;
+      const yellowCount = new Set(activeFlags.filter((f) => f.flagType === "yellow").map((f) => f.activityId)).size;
+      const redCount = new Set(activeFlags.filter((f) => f.flagType === "red").map((f) => f.activityId)).size;
+      const approvalFlags = activeFlags.filter((f) => isRegistrationFlagActive(f, flagSettings, now));
+      const activeApprovalFlag = approvalFlags.find((f) => f.flagType === "red")?.flagType ?? approvalFlags[0]?.flagType ?? null;
       const proposalCount = r.proposals.length;
       const viewerProposed = viewerEmail
         ? r.proposals.some((p) => p.proposerEmail === viewerEmail)
@@ -136,7 +132,7 @@ export default async function ActivityDetailPage({
           activityTitle: f.activity.title,
           issuerName: f.issuer.name,
         })),
-        isBanned: false,
+        activeApprovalFlag,
         pendingFlag: r.pendingFlag || null,
         pendingFlagReason: r.pendingFlagReason || null,
         proposalCount,
@@ -413,6 +409,8 @@ export default async function ActivityDetailPage({
         <RegistrationManager
           activityId={activity.id}
           activityStatus={activity.status}
+          activityVersion={activity.updatedAt.toISOString()}
+          canFinish={canManageRecap}
           canViewMemberDetail={canViewMemberDetail}
           capacity={activity.capacity}
           viewerIsIntern={viewerIsIntern}

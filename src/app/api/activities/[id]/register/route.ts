@@ -156,7 +156,7 @@ export async function POST(
       }
     }
 
-    // Create registration — shadow ban is checked at query time
+    // Flag restrictions apply when a leader approves the registration.
     await db.registration.create({
       data: {
         activityId,

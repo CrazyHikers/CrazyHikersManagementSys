@@ -4,10 +4,17 @@ import { db } from "@/lib/db";
 import { auth } from "@/lib/auth";
 import { can } from "@/lib/permissions";
 import { getSetting } from "@/lib/settings";
-import { getFlagSettings, unexpiredCutoff } from "@/lib/flags";
-import { deleteFile, getKeyFromUrl } from "@/lib/r2";
+import { getFlagSettings } from "@/lib/flags";
+import { deleteFile, getKeyFromUrl, headObject } from "@/lib/r2";
 import { cacheTags } from "@/lib/cache-tags";
+import { canEditActivityRecap, isGooglePhotosAlbumUrl, parseActivityRecap, RECAP_IMAGE_TYPES } from "@/lib/activity-recap";
 import type { Prisma } from "@/generated/prisma/client";
+
+class NoConfirmedMembersError extends Error {}
+
+function activityChanged() {
+  return NextResponse.json({ error: "Activity changed. Reload before continuing." }, { status: 409 });
+}
 
 export async function GET(
   _req: NextRequest,
@@ -48,102 +55,126 @@ export async function PATCH(
   }
 
   const { id } = await params;
-  const body = await request.json();
+  const body = await request.json().catch(() => null);
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return NextResponse.json({ error: "Invalid activity update" }, { status: 400 });
+  }
 
   try {
     // Handle status transitions with business logic
     if (body.status) {
-      const activity = await db.activity.findUnique({ where: { id } });
+      const activity = await db.activity.findUnique({
+        where: { id },
+        include: { activityManagers: { select: { userEmail: true, status: true, role: true } } },
+      });
       if (!activity) {
         return NextResponse.json({ error: "Not found" }, { status: 404 });
       }
 
       if (body.status === "completed") {
-        // Require at least one confirmed/attended member to finish
-        const confirmedCount = await db.registration.count({
-          where: {
-            activityId: id,
-            status: { in: ["registration_confirmed", "attended"] },
-          },
-        });
-        if (confirmedCount === 0) {
-          return NextResponse.json(
-            { error: "Cannot finish activity without confirmed members" },
-            { status: 400 }
-          );
+        const issuedBy = session.user.email;
+        if (!issuedBy || !canEditActivityRecap(session.user, activity.activityManagers)) {
+          return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+        }
+        if (activity.status !== "open") return activityChanged();
+
+        const recap = parseActivityRecap(body.recap, id);
+        if (!recap || recap.photoKeys.length !== 2 || body.recap.groupPhotoAnonymized !== true ||
+            (recap.albumUrl && !isGooglePhotosAlbumUrl(recap.albumUrl))) {
+          return NextResponse.json({ error: "Invalid completion recap" }, { status: 400 });
+        }
+        if (body.version !== activity.updatedAt.toISOString()) return activityChanged();
+
+        const photos = await Promise.all(recap.photoKeys.map(headObject));
+        if (photos.some((photo) => !photo || photo.sizeBytes <= 0 || !RECAP_IMAGE_TYPES.includes(photo.contentType))) {
+          return NextResponse.json({ error: "Invalid photo" }, { status: 400 });
         }
 
-        // Finalize pending flags before completion
-        const flaggedRegistrations = await db.registration.findMany({
-          where: {
-            activityId: id,
-            pendingFlag: { not: null },
-            status: { in: ["registration_confirmed", "attended", "absent"] },
-          },
-        });
+        const [flagSettings, yellowThreshold] = await Promise.all([
+          getFlagSettings(),
+          getSetting("yellow_to_red_threshold"),
+        ]);
+        const activeYellowCutoff = new Date();
+        activeYellowCutoff.setDate(activeYellowCutoff.getDate() - flagSettings.flag_expiry_days_yellow);
 
-        if (flaggedRegistrations.length > 0) {
-          const [flagSettings, yellowThreshold] = await Promise.all([
-            getFlagSettings(),
-            getSetting("yellow_to_red_threshold"),
-          ]);
+        const { qrCodeUrl, ...cleanedMetadata } = (activity.metadata as Record<string, unknown> | null) ?? {};
+        const completed = await db.$transaction(async (tx) => {
+          // Claim the transition before issuing flags or changing registrations.
+          const result = await tx.activity.updateMany({
+            where: { id, status: "open", updatedAt: activity.updatedAt },
+            data: {
+              status: "completed",
+              metadata: cleanedMetadata as Prisma.InputJsonValue,
+              recapDescription: recap.description,
+              recapPhotoKeys: recap.photoKeys,
+              recapAlbumUrl: recap.albumUrl,
+            },
+          });
+          if (!result.count) return false;
 
-          const issuedByEmail = session.user.email || "unknown";
-          const now = new Date();
+          const confirmedCount = await tx.registration.count({
+            where: { activityId: id, status: { in: ["registration_confirmed", "attended"] } },
+          });
+          if (confirmedCount === 0) throw new NoConfirmedMembersError();
 
+          const flaggedRegistrations = await tx.registration.findMany({
+            where: {
+              activityId: id,
+              pendingFlag: { in: ["yellow", "red"] },
+              status: { in: ["registration_confirmed", "attended", "absent"] },
+            },
+          });
+
+          const issuedFlags = flaggedRegistrations.length === 0 ? [] : await tx.userFlag.findMany({
+            where: { activityId: id, userEmail: { in: flaggedRegistrations.map((reg) => reg.userEmail) } },
+            select: { userEmail: true },
+          });
+          const alreadyFlagged = new Set(issuedFlags.map((flag) => flag.userEmail));
           for (const reg of flaggedRegistrations) {
-            let effectiveFlagType = reg.pendingFlag as "yellow" | "red";
+            if (alreadyFlagged.has(reg.userEmail)) continue;
+            let effectiveFlagType: "yellow" | "red" = reg.pendingFlag === "yellow" ? "yellow" : "red";
 
             // Auto-escalation: check if yellow flags should become red
             if (effectiveFlagType === "yellow") {
-              const activeYellowCount = await db.userFlag.count({
+              const priorYellowActivities = await tx.userFlag.groupBy({
+                by: ["activityId"],
                 where: {
                   userEmail: reg.userEmail,
                   flagType: "yellow",
                   invalidated: false,
-                  activity: { date: { gt: unexpiredCutoff(flagSettings, now) } },
+                  activity: { date: { gt: activeYellowCutoff } },
                 },
               });
-              if (activeYellowCount + 1 >= yellowThreshold) {
+              if (priorYellowActivities.length + 1 >= yellowThreshold) {
                 effectiveFlagType = "red";
               }
             }
 
-            await db.userFlag.create({
+            await tx.userFlag.create({
               data: {
                 userEmail: reg.userEmail,
                 activityId: id,
                 flagType: effectiveFlagType,
                 reason: reg.pendingFlagReason || null,
-                issuedBy: issuedByEmail,
+                issuedBy,
               },
             });
           }
-        }
 
-        // Clean up QR code URL from metadata
-        const meta = (activity.metadata as Record<string, unknown> | null) ?? {};
-        const qrCodeUrl = meta.qrCodeUrl;
-        const { qrCodeUrl: _, ...cleanedMetadata } = meta;
-
-        // Default still-confirmed registrations to attended, remove pending
-        await db.$transaction([
-          db.registration.updateMany({
+          await tx.registration.updateMany({
             where: { activityId: id, status: "registration_confirmed" },
             data: { status: "attended" },
-          }),
-          db.registration.deleteMany({
+          });
+          await tx.registration.deleteMany({
             where: { activityId: id, status: "registered" },
-          }),
-          db.activityManager.updateMany({
+          });
+          await tx.activityManager.updateMany({
             where: { activityId: id, status: "invited" },
             data: { token: null },
-          }),
-          db.activity.update({
-            where: { id },
-            data: { status: "completed", metadata: cleanedMetadata as Prisma.InputJsonValue },
-          }),
-        ]);
+          });
+          return true;
+        });
+        if (!completed) return activityChanged();
 
         // Delete QR code file from R2
         if (typeof qrCodeUrl === "string") {
@@ -151,23 +182,23 @@ export async function PATCH(
           if (key) await deleteFile(key).catch(() => {});
         }
       } else if (body.status === "cancelled") {
+        if (activity.status !== "open") return activityChanged();
         // Clean up QR code URL from metadata
-        const meta = (activity.metadata as Record<string, unknown> | null) ?? {};
-        const qrCodeUrl = meta.qrCodeUrl;
-        const { qrCodeUrl: _, ...cleanedMetadata } = meta;
-
-        await db.$transaction([
-          db.registration.deleteMany({ where: { activityId: id } }),
-          // Invalidate pending comanager invitation tokens
-          db.activityManager.updateMany({
+        const { qrCodeUrl, ...cleanedMetadata } = (activity.metadata as Record<string, unknown> | null) ?? {};
+        const cancelled = await db.$transaction(async (tx) => {
+          const result = await tx.activity.updateMany({
+            where: { id, status: "open", updatedAt: activity.updatedAt },
+            data: { status: "cancelled", metadata: cleanedMetadata as Prisma.InputJsonValue },
+          });
+          if (!result.count) return false;
+          await tx.registration.deleteMany({ where: { activityId: id } });
+          await tx.activityManager.updateMany({
             where: { activityId: id, status: "invited" },
             data: { token: null },
-          }),
-          db.activity.update({
-            where: { id },
-            data: { status: "cancelled", metadata: cleanedMetadata as Prisma.InputJsonValue },
-          }),
-        ]);
+          });
+          return true;
+        });
+        if (!cancelled) return activityChanged();
 
         // Delete QR code file from R2
         if (typeof qrCodeUrl === "string") {
@@ -279,6 +310,12 @@ export async function PATCH(
     revalidateTag(cacheTags.activities, { expire: 0 });
     return NextResponse.json({ success: true });
   } catch (error) {
+    if (error instanceof NoConfirmedMembersError) {
+      return NextResponse.json(
+        { error: "Cannot finish activity without confirmed members", code: "NO_CONFIRMED_MEMBERS" },
+        { status: 400 },
+      );
+    }
     console.error("Update activity error:", error);
     return NextResponse.json(
       { error: "Internal server error" },
