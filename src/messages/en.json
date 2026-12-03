@@ -1,4 +1,20 @@
 {
+  "wechatCallbackTest": {
+    "title": "WeChat callback test",
+    "description": "Check whether your WeChat Official Account forwards text messages with the sender’s OpenID.",
+    "appId": "Official Account AppID",
+    "appIdHelp": "Find the developer ID under Official Account → Basic Information in the WeChat developer console.",
+    "generate": "Generate test settings",
+    "invalidAppId": "Enter the full Official Account AppID starting with wx.",
+    "unavailable": "Test settings are temporarily unavailable.",
+    "expired": "These test settings have expired. Generate a fresh set.",
+    "credentials": "Official Account message push settings",
+    "expiresAt": "These settings are valid for two hours and expire at {time} Zurich time.",
+    "mode": "Choose Secure Mode for message encryption. If the console offers a data format, choose XML.",
+    "message": "Test message to send to the Official Account",
+    "messageHelp": "Enable message push, then send this text to the Official Account in WeChat. A reply with the end of your OpenID confirms the test.",
+    "restore": "Restore the original message push settings after testing. If a server URL is already configured, check what it serves before switching."
+  },
   "recap": {
     "title": "Activity recap",
     "finishTitle": "Publish recap and finish activity",

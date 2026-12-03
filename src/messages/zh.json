@@ -1,4 +1,20 @@
 {
+  "wechatCallbackTest": {
+    "title": "微信公众号回调测试",
+    "description": "验证公众号转发的文本消息是否包含发送者的 OpenID。",
+    "appId": "公众号 AppID",
+    "appIdHelp": "微信开发者平台的「公众号 → 基础信息」里可以找到开发者 ID（AppID）。",
+    "generate": "生成测试参数",
+    "invalidAppId": "请输入以 wx 开头的完整公众号 AppID。",
+    "unavailable": "测试参数暂时无法生成。",
+    "expired": "这组测试参数已失效，请重新生成。",
+    "credentials": "填写公众号的消息推送配置",
+    "expiresAt": "这组参数两小时内有效，瑞士时间 {time} 到期。",
+    "mode": "消息加解密方式选「安全模式」。如果后台提供数据格式选项，选「XML」。",
+    "message": "发送给公众号的测试码",
+    "messageHelp": "保存并启用消息推送后，用个人微信把这段文字发给公众号。收到含 OpenID 尾号的回复即表示测试通过。",
+    "restore": "测试后恢复原消息推送设置。如果当前已有服务器地址，先确认它的用途，再安排切换。"
+  },
   "recap": {
     "title": "活动回顾",
     "finishTitle": "发布回顾并结束活动",
