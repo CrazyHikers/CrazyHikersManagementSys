@@ -1,11 +1,8 @@
-import { NextRequest, NextResponse, after } from "next/server";
+import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/lib/db";
 import { auth } from "@/lib/auth";
 import { can, canApproveRegistrations } from "@/lib/permissions";
-import { findSameDayCommitment } from "@/lib/activity";
-import { notify, registrationConfirmedDispatch } from "@/lib/notify";
-import { getBaseUrl } from "@/lib/url";
-import { getFlagSettings, registrationBlockingFlags } from "@/lib/flags";
+import { stageRegistrationApproval } from "@/lib/registration-approvals";
 import type { Prisma } from "@/generated/prisma/client";
 
 const attendanceEligible: Prisma.RegistrationWhereInput = {
@@ -14,7 +11,7 @@ const attendanceEligible: Prisma.RegistrationWhereInput = {
 };
 
 export async function GET(
-  _req: NextRequest,
+  request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
   const session = await auth();
@@ -26,6 +23,19 @@ export async function GET(
   }
 
   const { id } = await params;
+  if (request.nextUrl.searchParams.has("approvalStatus")) {
+    const rows = await db.registration.findMany({
+      where: { activityId: id },
+      select: {
+        userEmail: true,
+        status: true,
+        confirmedAt: true,
+        pendingApproval: { select: { id: true, finalizeAt: true } },
+      },
+    });
+    return NextResponse.json(rows);
+  }
+
   const registrations = await db.registration.findMany({
     where: { activityId: id },
     include: { user: true },
@@ -81,14 +91,14 @@ export async function PATCH(
     }
   }
 
-  const { userEmail, status } = body;
+  const { userEmail, status, approvalId } = body;
 
   if (!userEmail || !status) {
     return NextResponse.json({ error: "Missing fields" }, { status: 400 });
   }
 
   try {
-    if (status === "registration_confirmed") {
+    if (status === "registration_confirmed" || status === "registered") {
       // Approving a member into the activity is reserved for non-intern
       // managers. Even if an intern is the main manager of this activity,
       // a qualified co-manager must perform the confirm.
@@ -99,85 +109,29 @@ export async function PATCH(
         );
       }
 
-      const blockingFlags = registrationBlockingFlags(await getFlagSettings());
-      const activeFlag = await db.userFlag.findFirst({ where: { ...blockingFlags, userEmail }, select: { id: true } });
-      if (activeFlag) {
-        return NextResponse.json(
-          { error: "A member with an active flag cannot be approved", code: "REGISTRATION_FLAG_ACTIVE" },
-          { status: 409 },
-        );
-      }
-
-      // Confirm registration and cancel conflicting same-day registrations
-      const activity = await db.activity.findUnique({
-        where: { id: activityId },
-      });
-
-      // Check capacity before confirming
-      if (activity && activity.capacity > 0) {
-        const confirmedCount = await db.registration.count({
+      if (status === "registered") {
+        if (typeof approvalId !== "string" || !approvalId) {
+          return NextResponse.json({ error: "Missing approval ID" }, { status: 400 });
+        }
+        const { count } = await db.pendingRegistrationApproval.deleteMany({
           where: {
+            id: approvalId,
             activityId,
-            status: { in: ["registration_confirmed", "attended"] },
+            userEmail,
+            finalizedAt: null,
+            finalizeAt: { gt: new Date() },
+            registration: { status: "registered", activity: { status: "open" } },
           },
         });
-        if (confirmedCount >= activity.capacity) {
-          return NextResponse.json(
-            { error: "Activity has reached maximum capacity" },
-            { status: 409 }
-          );
+        if (!count) {
+          return NextResponse.json({ error: "Approval can no longer be undone", code: "APPROVAL_WINDOW_CLOSED" }, { status: 409 });
         }
+        return NextResponse.json({ success: true, approval: null });
       }
 
-      // Block if the member already has a confirmed commitment (as member
-      // or as a confirmed manager/comanager) for another activity on the
-      // same day.
-      if (activity) {
-        const conflict = await findSameDayCommitment(userEmail, new Date(activity.date), activityId);
-        if (conflict) {
-          const label = conflict.role === "manager"
-            ? `This member is already managing "${conflict.title}" on the same day`
-            : `This member is already confirmed for "${conflict.title}" on the same day`;
-          return NextResponse.json({ error: label }, { status: 409 });
-        }
-      }
-
-      // Confirm and discard any intern proposals — they're meaningless
-      // post-approval and we don't want stale clock icons hanging around.
-      await db.$transaction([
-        db.registration.update({
-          where: {
-            activityId_userEmail: { activityId, userEmail },
-            status: "registered",
-            activity: { status: "open" },
-            user: { flags: { none: blockingFlags } },
-          },
-          data: { status: "registration_confirmed", confirmedAt: new Date() },
-        }),
-        db.registrationProposal.deleteMany({
-          where: { activityId, userEmail },
-        }),
-      ]);
-
-      // Fire push notification to whatever channels the user has enabled.
-      // `after()` keeps the function alive past the response; a bare
-      // unawaited promise would risk being killed by Vercel before the
-      // push completes. A delivery failure must not roll back the confirm.
-      if (activity) {
-        const baseUrl = getBaseUrl();
-        const dispatch = registrationConfirmedDispatch({
-          activityId,
-          activityTitle: activity.title,
-          url: `${baseUrl}/activities/${activityId}`,
-        });
-        after(async () => {
-          try {
-            await notify(userEmail, dispatch);
-          } catch (err) {
-            console.error("[notify] registration_confirmed failed:", err);
-          }
-        });
-      }
+      const result = await stageRegistrationApproval(activityId, userEmail);
+      if (result.error) return NextResponse.json(result, { status: 409 });
+      return NextResponse.json({ success: true, approval: result.approval });
     } else {
       await db.registration.update({
         where: {
@@ -190,7 +144,8 @@ export async function PATCH(
 
     return NextResponse.json({ success: true });
   } catch (error) {
-    if (error && typeof error === "object" && "code" in error && error.code === "P2025") {
+    if (error && typeof error === "object" && "code" in error &&
+        (error.code === "P2025" || error.code === "P2002" || error.code === "P2034")) {
       return NextResponse.json({ error: "Registration has changed or is no longer eligible" }, { status: 409 });
     }
     console.error("Update registration error:", error);
@@ -216,10 +171,10 @@ export async function DELETE(
   const { id: activityId } = await params;
   const body = await request.json();
 
-  // Bulk remove all unconfirmed (status="registered") registrations
+  // Exclude applications the leader has already approved for finalization.
   if (body.all === "unconfirmed") {
     const result = await db.registration.deleteMany({
-      where: { activityId, status: "registered" },
+      where: { activityId, status: "registered", pendingApproval: { is: null } },
     });
     return NextResponse.json({ success: true, removed: result.count });
   }

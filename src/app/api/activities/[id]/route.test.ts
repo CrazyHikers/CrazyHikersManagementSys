@@ -7,6 +7,7 @@ const mocks = vi.hoisted(() => ({
   registrationFindMany: vi.fn(),
   registrationUpdateMany: vi.fn(),
   registrationDeleteMany: vi.fn(),
+  findPendingApproval: vi.fn(),
   activityManagerUpdateMany: vi.fn(),
   existingFlags: vi.fn(),
   yellowActivities: vi.fn(),
@@ -30,6 +31,7 @@ const transactionClient = {
     deleteMany: mocks.registrationDeleteMany,
   },
   activityManager: { updateMany: mocks.activityManagerUpdateMany },
+  pendingRegistrationApproval: { findFirst: mocks.findPendingApproval },
   userFlag: { findMany: mocks.existingFlags, groupBy: mocks.yellowActivities, create: mocks.createFlag },
 };
 vi.mock("@/lib/db", () => ({ db: { activity: { findUnique: mocks.activityFindUnique }, $transaction: mocks.transaction } }));
@@ -79,6 +81,7 @@ describe("completing an activity", () => {
     mocks.activityUpdateMany.mockResolvedValue({ count: 1 });
     mocks.registrationCount.mockResolvedValue(1);
     mocks.registrationFindMany.mockResolvedValue([]);
+    mocks.findPendingApproval.mockResolvedValue(null);
     mocks.existingFlags.mockResolvedValue([]);
     mocks.yellowActivities.mockResolvedValue([]);
     mocks.headObject.mockResolvedValue({ sizeBytes: 24, contentType: "image/jpeg" });
@@ -129,6 +132,13 @@ describe("completing an activity", () => {
     expect(mocks.registrationFindMany).not.toHaveBeenCalled();
     expect(mocks.registrationUpdateMany).not.toHaveBeenCalled();
     expect(mocks.createFlag).not.toHaveBeenCalled();
+  });
+
+  it("leaves staged registrations intact while they are waiting to finalize", async () => {
+    mocks.findPendingApproval.mockResolvedValue({ id: "pending-approval" });
+    expect((await finish()).status).toBe(409);
+    expect(mocks.registrationDeleteMany).not.toHaveBeenCalled();
+    expect(mocks.registrationUpdateMany).not.toHaveBeenCalled();
   });
 
   it("skips members already flagged for this activity and counts distinct prior yellow activities", async () => {

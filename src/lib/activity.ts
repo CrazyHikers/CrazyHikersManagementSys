@@ -72,7 +72,11 @@ export function getDisplayStatus(
 export async function findSameDayCommitment(
   userEmail: string,
   activityDate: Date,
-  excludeActivityId?: string
+  excludeActivityId?: string,
+  { database = db, includePendingApprovals = false }: {
+    database?: Pick<typeof db, "registration" | "activityManager">;
+    includePendingApprovals?: boolean;
+  } = {},
 ): Promise<{ activityId: string; title: string; role: "member" | "manager" } | null> {
   const dayStart = new Date(activityDate.getFullYear(), activityDate.getMonth(), activityDate.getDate());
   const dayEnd = new Date(dayStart);
@@ -85,15 +89,18 @@ export async function findSameDayCommitment(
   };
 
   const [reg, mgmt] = await Promise.all([
-    db.registration.findFirst({
+    database.registration.findFirst({
       where: {
         userEmail,
-        status: "registration_confirmed",
+        OR: [
+          { status: "registration_confirmed" },
+          ...(includePendingApprovals ? [{ status: "registered" as const, pendingApproval: { isNot: null } }] : []),
+        ],
         activity: dateFilter,
       },
       include: { activity: { select: { id: true, title: true } } },
     }),
-    db.activityManager.findFirst({
+    database.activityManager.findFirst({
       where: {
         userEmail,
         status: "confirmed",

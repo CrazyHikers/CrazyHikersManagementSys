@@ -221,9 +221,12 @@ export async function DELETE(
       );
     }
 
-    await db.registration.delete({
-      where: { activityId_userEmail: { activityId, userEmail } },
+    const { count } = await db.registration.deleteMany({
+      where: { activityId, userEmail, status: "registered" },
     });
+    if (!count) {
+      return NextResponse.json({ error: "Registration has changed. Please refresh and try again." }, { status: 409 });
+    }
 
     return NextResponse.json({ message: "Registration withdrawn" });
   } catch (error) {

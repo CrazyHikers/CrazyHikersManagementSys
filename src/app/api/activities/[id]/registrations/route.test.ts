@@ -1,20 +1,14 @@
 import { beforeEach, expect, it, vi } from "vitest";
 
-const mocks = vi.hoisted(() => ({ findFlag: vi.fn(), findActivity: vi.fn(), update: vi.fn(), transaction: vi.fn() }));
+const mocks = vi.hoisted(() => ({ stageApproval: vi.fn(), undo: vi.fn(), update: vi.fn(), transaction: vi.fn() }));
 vi.mock("@/lib/db", () => ({ db: {
-  userFlag: { findFirst: mocks.findFlag },
-  activity: { findUnique: mocks.findActivity },
   registration: { update: mocks.update },
-  registrationProposal: { deleteMany: vi.fn() },
+  pendingRegistrationApproval: { deleteMany: mocks.undo },
   $transaction: mocks.transaction,
 } }));
 vi.mock("@/lib/auth", () => ({ auth: async () => ({ user: { role: "manager" } }) }));
 vi.mock("@/lib/permissions", () => ({ can: () => true, canApproveRegistrations: () => true }));
-vi.mock("@/lib/settings", () => ({ getSettings: async () => ({
-  ban_duration_yellow: 7, ban_duration_red: 30, flag_expiry_days_yellow: 180, flag_expiry_days_red: 365,
-}) }));
-vi.mock("@/lib/activity", () => ({ findSameDayCommitment: async () => null }));
-vi.mock("@/lib/notify", () => ({}));
+vi.mock("@/lib/registration-approvals", () => ({ stageRegistrationApproval: mocks.stageApproval }));
 
 import { PATCH } from "./route";
 
@@ -27,33 +21,42 @@ const approval = { userEmail: "member@example.com", status: "registration_confir
 
 beforeEach(() => {
   vi.clearAllMocks();
-  mocks.findActivity.mockResolvedValue(null);
-  mocks.findFlag.mockResolvedValue(null);
+  mocks.stageApproval.mockResolvedValue({ approval: { id: "approval-1", finalizeAt: "2026-12-11T12:10:00.000Z" } });
+  mocks.undo.mockResolvedValue({ count: 1 });
 });
 
 it("blocks approval with an active flag before changing the registration", async () => {
-  mocks.findFlag.mockResolvedValue({ id: "yellow-flag" });
+  mocks.stageApproval.mockResolvedValue({ error: "Active flag", code: "REGISTRATION_FLAG_ACTIVE" });
   const response = await updateRegistration(approval);
   expect(response.status).toBe(409);
   expect((await response.json()).code).toBe("REGISTRATION_FLAG_ACTIVE");
-  const { where } = mocks.findFlag.mock.calls[0][0];
-  expect(where).toMatchObject({
-    userEmail: approval.userEmail,
-    invalidated: false,
-    OR: [
-      { flagType: "yellow", activity: { date: { gt: expect.any(Date) } } },
-      { flagType: "red", activity: { date: { gt: expect.any(Date) } } },
-    ],
-  });
   expect(mocks.update).not.toHaveBeenCalled();
 });
 
-it("approves an eligible pending registration and guards the write against a new flag", async () => {
-  expect((await updateRegistration(approval)).status).toBe(200);
-  expect(mocks.update).toHaveBeenCalledWith(expect.objectContaining({
-    where: expect.objectContaining({ status: "registered", user: { flags: { none: expect.objectContaining({ invalidated: false }) } } }),
-    data: { status: "registration_confirmed", confirmedAt: expect.any(Date) },
-  }));
+it("returns the staged approval without confirming the registration", async () => {
+  const response = await updateRegistration(approval);
+  expect(response.status).toBe(200);
+  expect((await response.json()).approval.id).toBe("approval-1");
+  expect(mocks.stageApproval).toHaveBeenCalledWith("hike", approval.userEmail);
+  expect(mocks.update).not.toHaveBeenCalled();
+});
+
+it("undoes only the matching approval that is still within its 10-minute window", async () => {
+  const undo = { ...approval, status: "registered", approvalId: "approval-1" };
+  expect((await updateRegistration(undo)).status).toBe(200);
+  expect(mocks.undo).toHaveBeenCalledWith({ where: {
+    id: undo.approvalId,
+    activityId: "hike",
+    userEmail: undo.userEmail,
+    finalizedAt: null,
+    finalizeAt: { gt: expect.any(Date) },
+    registration: { status: "registered", activity: { status: "open" } },
+  } });
+  mocks.undo.mockResolvedValue({ count: 0 });
+  const late = await updateRegistration(undo);
+  expect(late.status).toBe(409);
+  expect((await late.json()).code).toBe("APPROVAL_WINDOW_CLOSED");
+  expect(mocks.update).not.toHaveBeenCalled();
 });
 
 it("does not allow a pending registration to skip approval through attendance updates", async () => {

@@ -49,6 +49,7 @@ export type Registration = {
   status: string;
   registeredAt: string;
   confirmedAt: string | null;
+  pendingApproval: { id: string; finalizeAt: string } | null;
   notes: string | null;
   formData?: RegistrationFormData | null;
   userProfile?: Record<string, unknown> | null;
@@ -204,6 +205,7 @@ export function RegistrationManager({
   const router = useRouter();
   const { registrations, setRegistrations } = useRegistrationsStore();
   const [saving, setSaving] = useState<string | null>(null);
+  const [now, setNow] = useState(() => Date.now());
   const [proposing, setProposing] = useState<string | null>(null);
   const [flagging, setFlagging] = useState<string | null>(null);
   const [expandedFormData, setExpandedFormData] = useState<Set<string>>(new Set());
@@ -224,7 +226,71 @@ export function RegistrationManager({
   const confirmedCount = registrations.filter((r) =>
     ["registration_confirmed", "attended"].includes(r.status)
   ).length;
-  const isAtCapacity = capacity > 0 && confirmedCount >= capacity;
+  const pendingApprovalCount = registrations.filter((r) => r.pendingApproval).length;
+  const isAtCapacity = capacity > 0 && confirmedCount + pendingApprovalCount >= capacity;
+
+  useEffect(() => {
+    const pending = new Map(registrations.flatMap(({ userEmail, pendingApproval }) =>
+      pendingApproval ? [[userEmail, pendingApproval] as const] : []
+    ));
+    if (pending.size === 0) return;
+
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+
+    function schedule() {
+      if (controller.signal.aborted) return;
+      const currentTime = Date.now();
+      const nextDeadline = Math.min(...[...pending.values()]
+        .map((approval) => Date.parse(approval.finalizeAt) - currentTime)
+        .filter((remaining) => remaining > 0));
+      timer = setTimeout(syncApprovals, Math.min(nextDeadline, 15_000));
+    }
+
+    async function syncApprovals() {
+      setNow(Date.now());
+      try {
+        const res = await fetch(`/api/activities/${activityId}/registrations?approvalStatus`, {
+          signal: controller.signal,
+          cache: "no-store",
+        });
+        if (!res.ok) return;
+        const rows: Pick<Registration, "userEmail" | "status" | "confirmedAt" | "pendingApproval">[] = await res.json();
+        const byEmail = new Map(rows.map((row) => [row.userEmail, row]));
+        if (controller.signal.aborted) return;
+
+        setRegistrations((current) => {
+          let changed = false;
+          const next = current.flatMap((reg) => {
+            if (!reg.pendingApproval || pending.get(reg.userEmail)?.id !== reg.pendingApproval.id) return [reg];
+            const row = byEmail.get(reg.userEmail);
+            if (row?.status === reg.status && row.pendingApproval?.id === reg.pendingApproval.id) return [reg];
+            changed = true;
+            if (!row) return [];
+            return [{
+              ...reg,
+              status: row.status,
+              confirmedAt: row.confirmedAt,
+              pendingApproval: row.status === "registered" ? row.pendingApproval : null,
+              proposalCount: row.status === "registered" ? reg.proposalCount : 0,
+              viewerProposed: row.status === "registered" && reg.viewerProposed,
+            }];
+          });
+          return changed ? next : current;
+        });
+      } catch (error) {
+        if (!controller.signal.aborted) console.error("Unable to refresh staged approvals", error);
+      } finally {
+        schedule();
+      }
+    }
+
+    schedule();
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, [activityId, registrations, setRegistrations]);
 
   function toggleFormData(userEmail: string) {
     setExpandedFormData((prev) => {
@@ -257,10 +323,8 @@ export function RegistrationManager({
     [activityId]
   );
 
-  // Immediate save — used by the "Confirm Registration" button. Has
-  // capacity/email side effects, so it stays network-first (not batched).
   const updateStatus = useCallback(
-    async (userEmail: string, newStatus: string) => {
+    async (userEmail: string, newStatus: "registration_confirmed" | "registered", approvalId?: string) => {
       setSaving(userEmail);
       try {
         const res = await fetch(
@@ -268,19 +332,25 @@ export function RegistrationManager({
           {
             method: "PATCH",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ userEmail, status: newStatus }),
+            body: JSON.stringify({ userEmail, status: newStatus, approvalId }),
           }
         );
         if (!res.ok) {
           const data = await res.json().catch(() => ({}));
+          if (data.code === "APPROVAL_WINDOW_CLOSED") {
+            setNow(Date.now());
+            throw new Error(t("approvalWindowClosed"));
+          }
           throw new Error(data.code === "REGISTRATION_FLAG_ACTIVE" ? t("activeFlagApprovalBlocked") : data.error || "Failed to update");
         }
+        const { approval } = await res.json();
+        setNow(Date.now());
         setRegistrations((prev) =>
           prev.map((r) =>
-            r.userEmail === userEmail ? { ...r, status: newStatus } : r
+            r.userEmail === userEmail ? { ...r, pendingApproval: approval } : r
           )
         );
-        toast.success(`${statusLabels[newStatus]}`);
+        toast.success(t(approval ? "approvalScheduled" : "approvalUndone"));
       } catch (err) {
         toast.error(err instanceof Error ? err.message : "Failed to update");
       } finally {
@@ -506,7 +576,7 @@ export function RegistrationManager({
 
   const [bulkRemoveOpen, setBulkRemoveOpen] = useState(false);
   const [bulkRemoving, setBulkRemoving] = useState(false);
-  const unconfirmedCount = registrations.filter((r) => r.status === "registered").length;
+  const unconfirmedCount = registrations.filter((r) => r.status === "registered" && !r.pendingApproval).length;
 
   const cancelActivity = useCallback(
     async () => {
@@ -541,7 +611,7 @@ export function RegistrationManager({
       });
       if (!res.ok) throw new Error("Failed");
       const data = await res.json();
-      setRegistrations((prev) => prev.filter((r) => r.status !== "registered"));
+      setRegistrations((prev) => prev.filter((r) => r.status !== "registered" || r.pendingApproval));
       toast.success(t("removedUnconfirmed", { count: data.removed ?? 0 }));
       setBulkRemoveOpen(false);
     } catch {
@@ -563,7 +633,7 @@ export function RegistrationManager({
               {canFinish && <ActivityCompletionDialog
                 activityId={activityId}
                 version={activityVersion}
-                disabled={confirmedCount === 0 || activityActionProcessing || !!saving || !!flagging}
+                disabled={confirmedCount === 0 || pendingApprovalCount > 0 || activityActionProcessing || !!saving || !!flagging}
                 flushAttendance={flushPendingSaves}
               />}
 
@@ -695,8 +765,8 @@ export function RegistrationManager({
                       <ClockIcon className="h-4 w-4" />
                     </span>
                   )}
-                  <Badge className={statusColors[reg.status]}>
-                    {statusLabels[reg.status]}
+                  <Badge className={reg.pendingApproval ? "bg-amber-100 text-amber-900" : statusColors[reg.status]}>
+                    {reg.pendingApproval ? t("approvalScheduled") : statusLabels[reg.status]}
                   </Badge>
                   {!reg.hasValidWaiver && (
                     <Badge variant="destructive" className="text-xs">
@@ -902,7 +972,19 @@ export function RegistrationManager({
               {isEditable && (
                 <div className="flex flex-col gap-2 items-end flex-shrink-0" onClick={(e) => e.stopPropagation()}>
                   {/* Status controls */}
-                  {reg.status === "registered" ? (
+                  {reg.pendingApproval ? (
+                    !viewerIsIntern && Date.parse(reg.pendingApproval.finalizeAt) > now && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="h-8 text-xs"
+                        onClick={() => updateStatus(reg.userEmail, "registered", reg.pendingApproval?.id)}
+                        disabled={saving === reg.userEmail}
+                      >
+                        {t("undoApproval")}
+                      </Button>
+                    )
+                  ) : reg.status === "registered" ? (
                     <div className="flex flex-col items-end gap-1">
                       {viewerIsIntern ? (
                         <Button

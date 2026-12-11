@@ -256,12 +256,26 @@ model Registration {
   activity  Activity               @relation(fields: [activityId], references: [id], onDelete: Cascade)
   user      User                   @relation(fields: [userEmail], references: [email], onDelete: Cascade)
   proposals RegistrationProposal[]
+  pendingApproval PendingRegistrationApproval?
 
   @@id([activityId, userEmail])
   @@index([activityId])
   @@index([userEmail])
   @@index([status])
   @@map("registrations")
+}
+
+model PendingRegistrationApproval {
+  id          String    @id @default(uuid())
+  activityId  String    @map("activity_id")
+  userEmail   String    @map("user_email")
+  finalizeAt  DateTime  @map("finalize_at")
+  finalizedAt DateTime? @map("finalized_at")
+
+  registration Registration @relation(fields: [activityId, userEmail], references: [activityId, userEmail], onDelete: Cascade)
+
+  @@unique([activityId, userEmail])
+  @@map("pending_registration_approvals")
 }
 
 // Soft endorsement that an intern manager added to a member's pending

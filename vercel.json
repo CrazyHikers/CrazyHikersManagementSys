@@ -1,5 +1,10 @@
 {
   "regions": ["fra1"],
+  "functions": {
+    "src/app/api/queues/registration-approvals/route.ts": {
+      "experimentalTriggers": [{ "type": "queue/v2beta", "topic": "registration-approvals" }]
+    }
+  },
   "crons": [
     {
       "path": "/api/cron/waivers",

@@ -31,7 +31,8 @@ export default async function ActivityDetailPage({
   const t = await getTranslations("dashboard.activities");
   const recapT = await getTranslations("recap");
   const session = await auth();
-  const canViewMemberDetail = session?.user ? can(session, "members.viewDetail") : false;
+  if (!session?.user || !can(session, "registrations.manage")) notFound();
+  const canViewMemberDetail = can(session, "members.viewDetail");
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const viewerIsIntern = (session?.user as any)?.isIntern === true;
   const flagSettings = await getFlagSettings();
@@ -45,6 +46,7 @@ export default async function ActivityDetailPage({
       registrations: {
         include: {
           proposals: true,
+          pendingApproval: { select: { id: true, finalizeAt: true } },
           user: {
             include: {
               registrations: {
@@ -117,6 +119,10 @@ export default async function ActivityDetailPage({
         status: r.status,
         registeredAt: r.registeredAt.toISOString(),
         confirmedAt: r.confirmedAt?.toISOString() || null,
+        pendingApproval: r.status === "registered" && r.pendingApproval ? {
+          id: r.pendingApproval.id,
+          finalizeAt: r.pendingApproval.finalizeAt.toISOString(),
+        } : null,
         notes: r.notes,
         formData: r.formData ? JSON.parse(JSON.stringify(r.formData)) : null,
         userProfile: r.user.profile ? JSON.parse(JSON.stringify(r.user.profile)) : null,

@@ -11,6 +11,7 @@ import { canEditActivityRecap, isGooglePhotosAlbumUrl, parseActivityRecap, RECAP
 import type { Prisma } from "@/generated/prisma/client";
 
 class NoConfirmedMembersError extends Error {}
+class PendingRegistrationApprovalsError extends Error {}
 
 function activityChanged() {
   return NextResponse.json({ error: "Activity changed. Reload before continuing." }, { status: 409 });
@@ -111,6 +112,12 @@ export async function PATCH(
             },
           });
           if (!result.count) return false;
+
+          const pendingApproval = await tx.pendingRegistrationApproval.findFirst({
+            where: { activityId: id, finalizedAt: null },
+            select: { id: true },
+          });
+          if (pendingApproval) throw new PendingRegistrationApprovalsError();
 
           const confirmedCount = await tx.registration.count({
             where: { activityId: id, status: { in: ["registration_confirmed", "attended"] } },
@@ -310,6 +317,9 @@ export async function PATCH(
     revalidateTag(cacheTags.activities, { expire: 0 });
     return NextResponse.json({ success: true });
   } catch (error) {
+    if (error instanceof PendingRegistrationApprovalsError) {
+      return NextResponse.json({ error: "Wait for pending approvals before finishing the activity" }, { status: 409 });
+    }
     if (error instanceof NoConfirmedMembersError) {
       return NextResponse.json(
         { error: "Cannot finish activity without confirmed members", code: "NO_CONFIRMED_MEMBERS" },
